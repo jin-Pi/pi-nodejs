@@ -376,7 +376,7 @@ The merchant account pays the fee. On the default Pi Testnet contract a call has
 A renewal that becomes chargeable between simulation and inclusion makes the contract write entries the simulated footprint doesn't include, and the whole call fails on chain (`transaction_failed`, `txFailed` with `invokeHostFunctionTrapped`) with nobody in the batch charged. With `retry: true` the SDK retries such a call once, and only when:
 
 - the RPC server confirms the first transaction failed with that trap, and its diagnostic events show an access outside the footprint (a failure without diagnostic events isn't retried);
-- a fresh simulation, on a ledger at least as new as the failed one and within 15 seconds (requests included), charges more renewals than the first simulation and its footprint gains a writable entry; when the error names the entry, the new footprint must be able to write it;
+- a fresh simulation, on a ledger at least as new as the failed one and within 15 seconds (requests included), charges more renewals than the first simulation and its footprint gains a writable entry; when the error names the entry (a contract data key, or an account), the new footprint must be able to write that entry; an access to a contract's instance isn't retried;
 - the first transaction's validity window hasn't ended. The retry uses the account's next sequence number and the same `maxTime`.
 
 Otherwise the call fails with the first `transaction_failed`, its message saying why it wasn't retried, and nothing more is sent. An unknown first outcome (`transaction_not_confirmed`) is never retried: reconcile it (look the `txid` up once its window has passed) before running the batch again.

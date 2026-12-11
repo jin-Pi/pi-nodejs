@@ -77,6 +77,8 @@ export interface FootprintTrap {
 // The footprint trap a FAILED getTransaction reply confirms, or the reason it doesn't confirm one.
 export const footprintTrapOf = (raw: Record<string, unknown>): FootprintTrap | { notEligible: string } => {
   if (raw.status !== "FAILED") return { notEligible: "the transaction didn't fail" };
+  // The reply must name the transaction: a failure reported without its hash proves nothing about the one sent.
+  if (typeof raw.txHash !== "string") return { notEligible: "the RPC reply didn't name the failed transaction" };
   const code = invokeResultCode(raw.resultXdr);
   if (code !== "invokeHostFunctionTrapped")
     return { notEligible: `the contract call failed with ${code ?? "an unreadable result"}` };
@@ -90,8 +92,12 @@ export const footprintTrapOf = (raw: Record<string, unknown>): FootprintTrap | {
   let found = false;
   for (const event of events) {
     try {
+      // Only the host's own diagnostic error events count: a contract event can carry any text.
+      if (event.event().type().name !== "diagnostic") continue;
       const body = event.event().body().v0();
-      if (!mentionsFootprint(body.data()) && !body.topics().some((topic) => mentionsFootprint(topic))) continue;
+      const [topic] = body.topics();
+      if (topic?.switch().name !== "scvSymbol" || topic.sym().toString() !== "error") continue;
+      if (!mentionsFootprint(body.data())) continue;
       found = true;
       const data = body.data();
       const items = data.switch().name === "scvVec" ? (data.vec() ?? []) : [];
@@ -121,11 +127,25 @@ export const writableKeys = (
   );
 };
 
-// Whether a writable entry is the one a named value designates: a contract data entry with that key, or the account
-// of that address.
-const designates = (key: StellarSdk.xdr.LedgerKey, value: StellarSdk.xdr.ScVal): boolean => {
+// Whether a writable entry is the one a named value designates: a contract data entry with that key (in a contract
+// the error also names, when it names one), or the account of that address. The host names a contract data entry as
+// [message, contract, key]; an error that names only a contract (its instance) designates no writable entry, so it
+// isn't retried.
+const designates = (
+  key: StellarSdk.xdr.LedgerKey,
+  value: StellarSdk.xdr.ScVal,
+  named: StellarSdk.xdr.ScVal[]
+): boolean => {
   try {
-    if (key.switch().name === "contractData") return key.contractData().key().toXDR("base64") === value.toXDR("base64");
+    if (key.switch().name === "contractData") {
+      const data = key.contractData();
+      if (data.key().toXDR("base64") !== value.toXDR("base64")) return false;
+      const contracts = named.filter(
+        (v) => v.switch().name === "scvAddress" && v.address().switch().name === "scAddressTypeContract"
+      );
+      const contract = StellarSdk.Address.fromScAddress(data.contract()).toString();
+      return contracts.length === 0 || contracts.some((v) => StellarSdk.Address.fromScVal(v).toString() === contract);
+    }
     if (key.switch().name === "account" && value.switch().name === "scvAddress") {
       const address = StellarSdk.Address.fromScVal(value);
       return address.toString() === StellarSdk.StrKey.encodeEd25519PublicKey(key.account().accountId().ed25519());
@@ -150,7 +170,7 @@ export const retryWouldHelp = (
   if (gained.length === 0) return { notEligible: "a fresh simulation's footprint gains no writable entry" };
   if (trap.named.length > 0) {
     const keys = [...next.writable].map((key) => StellarSdk.xdr.LedgerKey.fromXDR(key, "base64"));
-    if (!trap.named.some((value) => keys.some((key) => designates(key, value)))) {
+    if (!trap.named.some((value) => keys.some((key) => designates(key, value, trap.named)))) {
       return { notEligible: "a fresh simulation's footprint can't write the entry the failure named" };
     }
   }

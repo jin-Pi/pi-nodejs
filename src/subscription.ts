@@ -453,13 +453,22 @@ async function processSubscriptions(
   // The retry: the merchant pays a second fee. Its result or error names the first transaction.
   const firstAttempt: PiSubscriptionFirstAttempt = { txid, detail: failure.detail ?? "txFailed" };
   const withFirstAttempt = (err: unknown) => {
-    const error = err instanceof PiSubscriptionError ? err : new PiSubscriptionError("unexpected_response");
+    const error =
+      err instanceof PiSubscriptionError
+        ? err
+        : new PiSubscriptionError("unexpected_response", { data: { detail: errorText(err) } });
     error.firstAttempt = firstAttempt;
     error.message += ` (retried once: the first attempt, ${txid}, failed with ${firstAttempt.detail})`;
     return error;
   };
+  let retried: StellarSdk.Transaction;
   try {
-    const retried = prepare(retryTransaction, retrySimulated, keypair);
+    retried = prepare(retryTransaction, retrySimulated, keypair);
+  } catch (err) {
+    throw notRetried(`the retry couldn't be prepared: ${errorText(err)}`);
+  }
+  // From here the retry is sent: its outcome carries firstAttempt.
+  try {
     const retryTxid = retried.hash().toString("hex");
     await send(server, retried, retryTxid);
     const retryOutcome = await waitForTransaction(server, retryTxid, (maxTime + 10) * 1000);

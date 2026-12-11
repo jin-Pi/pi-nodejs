@@ -65,8 +65,8 @@ const diagnostic = (data: StellarSdk.xdr.ScVal) =>
 const footprintEvent = (named?: StellarSdk.xdr.ScVal) =>
   diagnostic(
     xdr.ScVal.scvVec([
-      xdr.ScVal.scvString("trying to access contract storage key outside of the footprint"),
-      ...(named ? [named] : []),
+      xdr.ScVal.scvString("trying to access contract data key outside of the footprint"),
+      ...(named ? [new StellarSdk.Address(CONTRACT).toScVal(), named] : []),
     ])
   );
 
@@ -99,6 +99,10 @@ let laterSimulation: Simulation;
 let firstOutcome: "trapped" | "sendError";
 // When set, the first getTransaction answer is a success about another transaction.
 let foreignAnswer: boolean;
+// How the retry ends on chain.
+let retryOutcome: "success" | "failed";
+// When the emulator reported the first failure: the catch-up starts right after.
+let failedAt: number;
 
 const accountEntryXdr = () =>
   xdr.LedgerEntryData.account(
@@ -146,6 +150,7 @@ const route = async (method: string, params: Record<string, unknown>): Promise<u
       }
       const index = sent.findIndex((tx) => tx.hash().toString("hex") === params.hash);
       if (index === 0) {
+        failedAt = Date.now();
         return {
           result: {
             status: "FAILED",
@@ -155,6 +160,11 @@ const route = async (method: string, params: Record<string, unknown>): Promise<u
             resultXdr: trappedResultXdr(),
             diagnosticEventsXdr: [footprintEvent(NAMED)],
           },
+        };
+      }
+      if (retryOutcome === "failed") {
+        return {
+          result: { status: "FAILED", txHash: params.hash, ledger: FAILED_LEDGER + 2, resultXdr: trappedResultXdr() },
         };
       }
       return {
@@ -201,6 +211,7 @@ beforeEach(() => {
   laterSimulation = { charged: 2, writable: [KEY_A, KEY_B], latestLedger: FAILED_LEDGER };
   firstOutcome = "trapped";
   foreignAnswer = false;
+  retryOutcome = "success";
 });
 afterEach(() => Object.assign(retryTiming, savedTiming));
 
@@ -245,14 +256,26 @@ describe("Subscription.process retry against an RPC emulator", () => {
     assert.equal(sent.length, 1);
   });
 
+  it("keeps firstAttempt on the error when the retry fails too", async () => {
+    retryOutcome = "failed";
+    const err = await failsWith(run(true), "transaction_failed", /retried once: the first attempt/);
+    assert.equal(sent.length, 2);
+    assert.equal(err.txid, sent[1].hash().toString("hex"));
+    assert.deepEqual(err.firstAttempt, { txid: sent[0].hash().toString("hex"), detail: "txFailed" });
+  });
+
   it("doesn't retry unless asked", async () => {
     await failsWith(run(), "transaction_failed", /^(?!.*not retried)/);
     assert.equal(sent.length, 1);
   });
 
   it("sends nothing more when the fresh simulation's footprint is unchanged", async () => {
-    laterSimulation = { charged: 1, writable: [KEY_A], latestLedger: FAILED_LEDGER };
-    await failsWith(run(true), "transaction_failed", /not retried: a fresh simulation charges 1 renewals/);
+    laterSimulation = { charged: 2, writable: [KEY_A], latestLedger: FAILED_LEDGER };
+    await failsWith(
+      run(true),
+      "transaction_failed",
+      /not retried: a fresh simulation's footprint gains no writable entry/
+    );
     assert.equal(sent.length, 1);
   });
 
@@ -281,6 +304,8 @@ describe("Subscription.process retry against an RPC emulator", () => {
       /not retried: the RPC server didn't reach ledger 105 within 0.3 s/
     );
     assert.equal(sent.length, 1);
+    // The held simulation (600 ms) didn't outlive the 300 ms deadline.
+    assert.ok(Date.now() - failedAt < 550, `catch-up took ${Date.now() - failedAt} ms`);
     assert.equal(behind.firstAttempt, undefined);
     assert.equal(timedOut.firstAttempt, undefined);
   });
@@ -289,6 +314,7 @@ describe("Subscription.process retry against an RPC emulator", () => {
 describe("retry eligibility", () => {
   const failed = (extra: Record<string, unknown> = {}) => ({
     status: "FAILED",
+    txHash: "cd".repeat(32),
     ledger: FAILED_LEDGER,
     resultXdr: trappedResultXdr(),
     diagnosticEventsXdr: [footprintEvent(NAMED)],
@@ -301,7 +327,7 @@ describe("retry eligibility", () => {
     assert.equal(trap.ledger, FAILED_LEDGER);
     assert.deepEqual(
       trap.named.map((v) => v.toXDR("base64")),
-      [NAMED.toXDR("base64")]
+      [new StellarSdk.Address(CONTRACT).toScVal(), NAMED].map((v) => v.toXDR("base64"))
     );
   });
 
@@ -310,6 +336,29 @@ describe("retry eligibility", () => {
     ["another failure", failed({ resultXdr: undefined })],
     ["an unreadable ledger", failed({ ledger: undefined })],
     ["no diagnostic events", failed({ diagnosticEventsXdr: [] })],
+    ["a reply that doesn't name the transaction", failed({ txHash: undefined })],
+    [
+      "the text in a contract event",
+      failed({
+        diagnosticEventsXdr: [
+          new xdr.DiagnosticEvent({
+            inSuccessfulContractCall: false,
+            event: new xdr.ContractEvent({
+              ext: new xdr.ExtensionPoint(0),
+              contractId: null,
+              type: xdr.ContractEventType.contract(),
+              body: new xdr.ContractEventBody(
+                0,
+                new xdr.ContractEventV0({
+                  topics: [xdr.ScVal.scvSymbol("error")],
+                  data: xdr.ScVal.scvString("outside of the footprint"),
+                })
+              ),
+            }),
+          }).toXDR("base64"),
+        ],
+      }),
+    ],
     [
       "diagnostics about something else",
       failed({ diagnosticEventsXdr: [diagnostic(xdr.ScVal.scvString("out of budget"))] }),
@@ -347,6 +396,33 @@ describe("retry eligibility", () => {
         { ledger: 1, named: [named] },
         { charged: 0, writable: set(KEY_A) },
         { charged: 1, writable: set(KEY_A, accountKey) }
+      ),
+      true
+    );
+  });
+
+  it("doesn't match the named key in another contract's storage", () => {
+    const other = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 7));
+    const otherKey = xdr.LedgerKey.contractData(
+      new xdr.LedgerKeyContractData({
+        contract: new StellarSdk.Address(other).toScAddress(),
+        key: NAMED,
+        durability: xdr.ContractDataDurability.persistent(),
+      })
+    );
+    const named = [new StellarSdk.Address(CONTRACT).toScVal(), NAMED];
+    assert.ok(
+      retryWouldHelp(
+        { ledger: 1, named },
+        { charged: 1, writable: set(KEY_A) },
+        { charged: 2, writable: set(KEY_A, otherKey) }
+      ) !== true
+    );
+    assert.equal(
+      retryWouldHelp(
+        { ledger: 1, named },
+        { charged: 1, writable: set(KEY_A) },
+        { charged: 2, writable: set(KEY_A, KEY_B) }
       ),
       true
     );
