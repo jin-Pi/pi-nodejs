@@ -242,6 +242,9 @@ describe("Subscription.process retry against an RPC emulator", () => {
     assert.equal(outcome.result.charged, 2);
     assert.equal(BigInt(second.sequence), BigInt(first.sequence) + 1n);
     assert.equal(second.timeBounds?.maxTime, first.timeBounds?.maxTime);
+    // The retry's fee is assembled like the first one's: inclusion fee plus the simulated resource fee with 50% headroom.
+    assert.equal(second.fee, String(100000 + (1000 * 3) / 2));
+    assert.equal(first.fee, second.fee);
     assert.deepEqual(
       writableKeys(
         StellarSdk.SorobanDataBuilder.fromXDR(second.toEnvelope().v1().tx().ext().sorobanData().toXDR("base64"))
