@@ -18,7 +18,7 @@ const PAYMENT_ID = "payout-1";
 const AMOUNT = 1.5;
 const START = Date.UTC(2030, 0, 1) / 1000;
 
-type Mode = "apply" | "applyThenDrop" | "drop" | "hold" | "otherHash";
+type Mode = "apply" | "applyThenDrop" | "drop" | "hold" | "otherHash" | "refuseFee";
 type CancelMode = "apply" | "drop" | "stillOpen" | "hold";
 
 let server: http.Server;
@@ -32,6 +32,8 @@ let submitMode: Mode;
 let cancelMode: CancelMode;
 let held: (() => void)[];
 let reached: (() => void) | undefined;
+// When set, GET /fee_stats (while submitPayment prepares its transaction) is held open.
+let holdPreparation: boolean;
 
 const freshPayment = (): PaymentDTO => ({
   identifier: PAYMENT_ID,
@@ -124,7 +126,10 @@ const handle = async (req: http.IncomingMessage, body: string, res: http.ServerR
       _links: {},
     });
   }
-  if (route === "GET /fee_stats") return json(res, 200, { last_ledger_base_fee: "100000" });
+  if (route === "GET /fee_stats") {
+    if (holdPreparation) await waitHere();
+    return json(res, 200, { last_ledger_base_fee: "100000" });
+  }
   if (route === "GET /ledgers") {
     const record = { sequence: ledger, closed_at: new Date(closeTime * 1000).toISOString(), _links: {} };
     return json(res, 200, { _links: links, _embedded: { records: [record] } });
@@ -140,6 +145,10 @@ const handle = async (req: http.IncomingMessage, body: string, res: http.ServerR
     const envelope = new URLSearchParams(body).get("tx") ?? "";
     if (submitMode === "hold") await waitHere();
     if (submitMode === "drop") return void req.socket.destroy();
+    // This node refuses the copy (e.g. surge pricing) without applying it.
+    if (submitMode === "refuseFee") {
+      return json(res, 400, { status: 400, extras: { result_codes: { transaction: "tx_insufficient_fee" } } });
+    }
     const answer = applyTransaction(envelope);
     if (submitMode === "applyThenDrop") return void req.socket.destroy();
     if (submitMode === "otherHash") return json(res, 200, { hash: "ab".repeat(32), successful: true, ledger });
@@ -186,6 +195,7 @@ beforeEach(() => {
   cancelMode = "apply";
   held = [];
   reached = undefined;
+  holdPreparation = false;
 });
 
 const pi = () => new PiNetwork("test-api-key", appWallet.secret());
@@ -329,15 +339,44 @@ describe("A2U payout against the ledger emulator", () => {
     assert.equal(payment.status.cancelled, false);
   });
 
-  it("reports an expired envelope that never landed, and then allows a new transaction", async () => {
+  it("reports an expired envelope and keeps refusing new transactions until a cancel settles it", async () => {
     const sdk = pi();
     const lost = await unknownSubmit(sdk, "drop");
     closeTime = lost.maxTime + 1;
-    await rejectsWith(sdk.resubmitPayment(PAYMENT_ID, lost.envelopeXdr), "envelope_expired");
+    const err = await rejectsWith(sdk.resubmitPayment(PAYMENT_ID, lost.envelopeXdr), "envelope_expired");
+    assert.equal(err.envelopeXdr, lost.envelopeXdr);
+    // A lagging Horizon replica can miss a landed transaction: no new transaction on this instance's word.
+    await rejectsWith(sdk.submitPayment(PAYMENT_ID), "payment_tx_present", /isn't known yet/);
     assert.equal(posts.transactions, 1);
-    const txid = await sdk.submitPayment(PAYMENT_ID);
-    assert.notEqual(txid, lost.txid);
+    assert.equal((await sdk.cancelPayment(PAYMENT_ID, { envelopeXdr: lost.envelopeXdr })).status.cancelled, true);
+    assert.equal(paidTimes(), 0);
+  });
+
+  it("keeps the recovery data when a node refuses the resubmitted copy while it may still land", async () => {
+    const sdk = pi();
+    const lost = await unknownSubmit(sdk, "drop");
+    submitMode = "refuseFee";
+    const err = await rejectsWith(sdk.resubmitPayment(PAYMENT_ID, lost.envelopeXdr), "tx_insufficient_fee");
+    assert.equal(err.envelopeXdr, lost.envelopeXdr);
+    submitMode = "apply";
+    await rejectsWith(sdk.submitPayment(PAYMENT_ID), "payment_tx_present", /isn't known yet/);
+    assert.equal(await sdk.resubmitPayment(PAYMENT_ID, lost.envelopeXdr), lost.txid);
     assert.equal(paidTimes(), 1);
+  });
+
+  it("doesn't send when the payment is completed while the transaction is prepared", async () => {
+    const earlier = await unknownSubmit(pi(), "applyThenDrop"); // paid by another instance, outcome lost there
+    const sdk = pi();
+    holdPreparation = true;
+    const onHold = heldRequest();
+    const submit = sdk.submitPayment(PAYMENT_ID);
+    await onHold;
+    await sdk.completePayment(PAYMENT_ID, earlier.txid);
+    releaseHeld();
+    await rejectsWith(submit, "already_completed");
+    assert.equal(posts.transactions, 1);
+    assert.equal(paidTimes(), 1);
+    await rejectsWith(sdk.cancelPayment(PAYMENT_ID, { envelopeXdr: earlier.envelopeXdr }), "already_completed");
   });
 
   it("reports a landed transaction the platform doesn't link to the payment", async () => {

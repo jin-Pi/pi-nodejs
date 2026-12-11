@@ -17,10 +17,10 @@ import {
   recovery,
   refuseFreshSend,
   send,
+  trackedConflict,
   SignedPayout,
   signedPayout,
   unknownOutcome,
-  unresolvedSend,
 } from "./payout.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
 
@@ -98,8 +98,9 @@ export default class PiNetwork {
     try {
       const payment = await this.getPayment(paymentId);
       const { transaction, signed } = parseEnvelope(envelopeXdr, payment, this.myKeypair);
-      if (record.sent && record.sent.txid !== signed.txid) throw unresolvedSend(paymentId, record.sent);
-      this.track(record, signed, false);
+      if (record.sent && record.sent.txid !== signed.txid)
+        throw trackedConflict(paymentId, { ...record, sent: record.sent });
+      if (record.sent?.txid !== signed.txid) this.track(record, signed, false);
       if (payment.status.developer_completed) {
         record.completed = true;
         throw alreadyCompleted(paymentId);
@@ -253,12 +254,12 @@ export default class PiNetwork {
     if (result.outcome === "unknown") throw unknownOutcome(paymentId, signed);
     // A resubmitted envelope can be refused because it already landed (on a replica this one hasn't caught up with).
     if (payment) {
+      // This copy was refused, but an earlier copy of the same envelope may still be queued: only the chain decides.
       const status = await this.checkOnChain(paymentId, horizon, signed);
       if (status === "landed") return this.landedFor(payment, record, signed);
       if (status !== "open") throw this.settledUnpaid(paymentId, record, signed, status);
-      if (result.code === "tx_bad_seq") {
-        throw new PiPaymentError("tx_bad_seq", { data: { paymentId, ...recovery(signed) } });
-      }
+      this.track(record, signed, false);
+      throw new PiPaymentError(result.code as PiPaymentErrorCode, { data: { paymentId, ...recovery(signed) } });
     }
     this.track(record, undefined, false);
     throw new PiPaymentError(result.code as PiPaymentErrorCode, { data: { paymentId, txid: signed.txid } });
@@ -287,15 +288,19 @@ export default class PiNetwork {
     return this.landed(record, signed);
   };
 
-  // failed or expired: the transaction can never pay the payment.
+  // failed: on chain without paying, so it never can. expired: Horizon has no record of it after its maxTime, but a
+  // lagging replica can miss a landed transaction, so this instance keeps refusing new transactions for the payment
+  // until a cancelPayment with the envelope settles it.
   private settledUnpaid = (paymentId: string, record: PayoutRecord, signed: SignedPayout, status: ChainStatus) => {
+    if (status === "expired") {
+      this.track(record, signed, false);
+      return new PiPaymentError("envelope_expired", { data: { paymentId, ...recovery(signed) } });
+    }
     this.track(record, undefined, false);
-    return status === "expired"
-      ? new PiPaymentError("envelope_expired", { data: { paymentId, txid: signed.txid, maxTime: signed.maxTime } })
-      : new PiPaymentError("tx_failed", {
-          messageOverride: "The transaction failed on chain: it paid nothing.",
-          data: { paymentId, txid: signed.txid },
-        });
+    return new PiPaymentError("tx_failed", {
+      messageOverride: "The transaction failed on chain: it paid nothing.",
+      data: { paymentId, txid: signed.txid },
+    });
   };
 
   private checkOnChain = async (paymentId: string, horizon: StellarSdk.Horizon.Server, signed: SignedPayout) => {
@@ -310,7 +315,12 @@ export default class PiNetwork {
   private checkCancellable = async (paymentId: string, record: PayoutRecord, envelopeXdr: unknown) => {
     const payment = await this.getPayment(paymentId);
     const { signed } = parseEnvelope(envelopeXdr, payment, this.myKeypair);
-    if (record.sent && record.sent.txid !== signed.txid) throw unresolvedSend(paymentId, record.sent);
+    if (record.sent && record.sent.txid !== signed.txid)
+      throw trackedConflict(paymentId, { ...record, sent: record.sent });
+    if (payment.status.developer_completed) {
+      record.completed = true;
+      throw alreadyCompleted(paymentId);
+    }
     const paid = (sent: SignedPayout) =>
       new PiPaymentError("payment_tx_present", {
         messageOverride: `Transaction ${sent.txid} paid this payment: complete it with completePayment instead of cancelling.`,

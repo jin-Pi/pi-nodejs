@@ -209,7 +209,7 @@ Finishes a payout whose outcome was unknown, from the envelope of the earlier `u
 - Required parameters: `paymentId, envelopeXdr`
 - Return value: `a transaction identifier (txid: string)`
 
-It checks that the envelope is a transaction this app wallet signed for this payment (otherwise `envelope_mismatch`), then looks it up on Horizon. If it landed, it returns its txid without sending anything. If it is not on chain and still valid, it sends the same envelope again: a transaction can land only once, so this can't pay twice. If it can no longer land (its `maxTime` has passed), it throws `envelope_expired`. If it landed but the Pi Platform doesn't link it to the payment (the payment was cancelled, or is linked to another transaction, in `linkedTxid`), it throws `landed_unlinked`: the transaction paid outside the payment, so don't pay again.
+It checks that the envelope is a transaction this app wallet signed for this payment (otherwise `envelope_mismatch`), then looks it up on Horizon. If it landed, it returns its txid without sending anything. If it is not on chain and still valid, it sends the same envelope again: a transaction can land only once, so this can't pay twice. If Horizon has no record of it after its `maxTime`, it throws `envelope_expired`. Horizon replicas can lag and miss a transaction that landed, so the instance keeps refusing new transactions for the payment: look the `txid` up yourself, then settle it with `cancelPayment(paymentId, { envelopeXdr })`. If a node refuses the resent copy (for example `tx_insufficient_fee`) while the transaction may still land, the error carries `txid`, `maxTime` and `envelopeXdr` again and the refusal stays. If it landed but the Pi Platform doesn't link it to the payment (the payment was cancelled, or is linked to another transaction, in `linkedTxid`), it throws `landed_unlinked`: the transaction paid outside the payment, so don't pay again.
 
 ### `completePayment`
 
@@ -282,7 +282,8 @@ The SDK keeps what it knows about a payment in memory, per `PiNetwork` instance.
 - run one payout operation per payment at a time across all workers and processes (for example, a lock or a queue keyed by payment ID); two instances can each send a fresh transaction for the same payment;
 - store the payment ID before `submitPayment`, and `txid`, `maxTime` and `envelopeXdr` durably as soon as an error carries them;
 - after a crash, a restart or a missing reply, reconcile before sending again: call `resubmitPayment` or `cancelPayment` with the stored envelope instead of `submitPayment`;
-- if the recovery data was lost, check the payment on the Pi Platform (`getPayment`) and the app wallet's transactions on Horizon (the payment ID is the transaction memo) before paying again.
+- if the recovery data was lost, check the payment on the Pi Platform (`getPayment`) and the app wallet's transactions on Horizon (the payment ID is the transaction memo) before paying again;
+- before creating a new payment for a cancelled one, look the old `txid` up on Horizon yourself: the SDK's "not found" comes from one Horizon replica, which can lag.
 
 ### `getIncompleteServerPayments`
 

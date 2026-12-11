@@ -41,14 +41,7 @@ const conflict = (paymentId: string, message: string, sent?: SignedPayout) =>
 export const refuseFreshSend = (paymentId: string, record: PayoutRecord): PiPaymentError | null => {
   if (record.busy) return busyConflict(paymentId, record);
   if (record.completed) return alreadyCompleted(paymentId);
-  if (record.sent && record.landed) {
-    return conflict(
-      paymentId,
-      `Transaction ${record.sent.txid} paid this payment: call completePayment with it instead of sending another.`,
-      record.sent
-    );
-  }
-  if (record.sent) return unresolvedSend(paymentId, record.sent);
+  if (record.sent) return trackedConflict(paymentId, { ...record, sent: record.sent });
   if (record.cancelUncertain) return cancelUnsettled(paymentId);
   return null;
 };
@@ -58,6 +51,17 @@ export const cancelUnsettled = (paymentId: string) =>
     paymentId,
     "An earlier cancelPayment for this payment may have been applied: call cancelPayment again to settle it before sending."
   );
+
+// Why the transaction this instance tracks for the payment stands in the way: it paid (complete the payment), or its
+// outcome isn't known yet (recover it).
+export const trackedConflict = (paymentId: string, record: PayoutRecord & { sent: SignedPayout }) =>
+  record.landed
+    ? conflict(
+        paymentId,
+        `Transaction ${record.sent.txid} paid this payment: call completePayment with it instead of sending another.`,
+        record.sent
+      )
+    : unresolvedSend(paymentId, record.sent);
 
 export const busyConflict = (paymentId: string, record: PayoutRecord) =>
   conflict(paymentId, `A ${record.busy} for this payment is already running on this instance: nothing was sent.`);
