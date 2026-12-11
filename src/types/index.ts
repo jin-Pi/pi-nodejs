@@ -12,6 +12,12 @@ export interface TransactionData {
   toAddress: string;
 }
 
+export interface CancelPaymentOptions {
+  // The signed envelope of a transaction sent for the payment (from an earlier PiPaymentError), checked on chain
+  // before cancelling.
+  envelopeXdr?: string;
+}
+
 export type NetworkPassphrase = "Pi Network" | "Pi Testnet";
 export type Direction = "user_to_app" | "app_to_user";
 

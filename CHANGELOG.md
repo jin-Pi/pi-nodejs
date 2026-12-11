@@ -11,10 +11,22 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 - `SmartContract.Subscription.process(merchantSecret, serviceId, offset, limit, options?)`: runs the Pi Subscription contract's `process` from your server. It signs with the merchant wallet's secret seed and sends the call straight to the Pi Soroban RPC server, so renewals can be collected by a scheduled job instead of through the Pi Browser. Same path and argument order as the client SDK's `Pi.SmartContract.Subscription.process`.
   - `serviceId`, `offset` and `limit` each take a number, a bigint or a string of digits.
   - The return type follows `options.mode`: `ProcessSubmitResult` for `"submit"` (the default), `ProcessResult` for `"simulate"`.
+- A2U payouts fail closed. Within one `PiNetwork` instance, `submitPayment` doesn't send a second transaction for a payment while another operation on it runs, while a transaction it sent may still land or landed uncompleted, after a confirmed completion, or while a cancel's outcome is unknown (`payment_tx_present` or `already_completed`). It always reads the payment right before sending.
+- `resubmitPayment(paymentId, envelopeXdr)`: finishes a payout whose outcome was unknown, after checking the envelope on Horizon; it can't pay twice. New codes `envelope_mismatch`, `envelope_expired` and `landed_unlinked`.
+- `cancelPayment(paymentId, { envelopeXdr })`: cancels only once that transaction can no longer pay the payment.
+- `PiPaymentError` carries `maxTime` and `envelopeXdr` with an unknown outcome, and `linkedTxid` with `landed_unlinked`.
 - `PiSubscriptionError`, with a `code` for each failure and the contract error's name when the contract refuses a call.
 - A CommonJS build (`dist/index.cjs`) next to the ES module build (`dist/index.js`), so both `import` and `require()` work.
 
 ### Breaking changes
+
+- `submitPayment` throws `unknown_error` with `txid`, `maxTime` and `envelopeXdr` when Horizon's answer is lost, and then refuses a new `submitPayment` for that payment on the same instance (`payment_tx_present`) until it is recovered with `resubmitPayment` or `cancelPayment(paymentId, { envelopeXdr })`. Apps that retried `submitPayment` after an error must recover instead. `cancelPayment(paymentId)` is likewise refused for a payment with such a transaction unless the envelope is passed.
+  ```ts
+  // 0.1.x and before this change
+  cancelPayment(paymentId: string): Promise<PaymentDTO>;
+  // now: the optional options argument lets the SDK check the sent transaction on chain before cancelling
+  cancelPayment(paymentId: string, options?: { envelopeXdr?: string }): Promise<PaymentDTO>;
+  ```
 
 - **Node.js 22.12 or later** is required. `@stellar/stellar-sdk` 16 needs Node.js 22 or later and its CommonJS build uses `require()` to load ES-module-only dependencies. Node.js 22 enables that support by default from 22.12. Apps on older Node.js can use 0.1.x.
 - Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`); on Node.js 22.12–22.20 and 23.x, set undici's `EnvHttpProxyAgent` as the global dispatcher (see the README's upgrade notes). Pi Platform API requests still use axios.

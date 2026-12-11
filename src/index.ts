@@ -1,17 +1,34 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types/index.js";
-import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils.js";
+import { CancelPaymentOptions, NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types/index.js";
+import { createPlatformApiClient, isMainnet } from "./utils.js";
 import { config } from "./config.js";
 import { AxiosInstance, isAxiosError } from "axios";
-import { PiPaymentError } from "./PiPaymentError.js";
+import { PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError.js";
 import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
 import { SmartContract } from "./subscription.js";
+import {
+  alreadyCompleted,
+  busyConflict,
+  cancelUnsettled,
+  chainStatus,
+  ChainStatus,
+  parseEnvelope,
+  PayoutRecord,
+  recovery,
+  refuseFreshSend,
+  send,
+  SignedPayout,
+  signedPayout,
+  unknownOutcome,
+  unresolvedSend,
+} from "./payout.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
 
 export default class PiNetwork {
   private api: AxiosInstance;
   private myKeypair: StellarSdk.Keypair;
-  private currentPayment: PaymentDTO | null = null;
+  // One record per payment this instance touched; see payout.ts for the rules.
+  private payouts = new Map<string, PayoutRecord>();
 
   constructor(apiKey: string, walletPrivateSeed: string) {
     this.validateSeedFormat(walletPrivateSeed);
@@ -26,7 +43,6 @@ export default class PiNetwork {
       this.validatePaymentData(payment);
 
       const response = await this.api.post<PaymentDTO>(`/payments`, { payment });
-      this.currentPayment = response.data;
 
       return response.data.identifier;
     } catch (err) {
@@ -46,70 +62,76 @@ export default class PiNetwork {
     }
   };
 
+  // Sends a new transaction for the payment. Refused (nothing sent) while this instance knows of a transaction for it
+  // that may still land or that landed, of an operation on it in progress, of its completion, or of a cancel whose
+  // outcome is unknown. An unknown outcome throws unknown_error with txid, maxTime and envelopeXdr to recover with.
   public submitPayment = async (paymentId: string): Promise<string> => {
+    const record = this.record(paymentId);
+    const refusal = refuseFreshSend(paymentId, record);
+    if (refusal) throw refusal;
+    record.busy = "submit";
     try {
-      if (!this.currentPayment || this.currentPayment.identifier != paymentId) {
-        this.currentPayment = await this.getPayment(paymentId);
-        const txid = this.currentPayment.transaction?.txid;
-
-        if (txid) {
-          throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid } });
-        }
-      }
-
-      const {
-        amount,
-        identifier: paymentIdentifier,
-        from_address: fromAddress,
-        to_address: toAddress,
-      } = this.currentPayment;
-
-      const piHorizon = this.getHorizonClient(this.currentPayment.network);
-      const transactionData: TransactionData = {
-        amount,
-        paymentIdentifier,
-        fromAddress,
-        toAddress,
-      };
-
-      const transaction = await this.buildA2UTransaction(piHorizon, transactionData, this.currentPayment.network);
-      const response = await piHorizon.submitTransaction(transaction);
-
-      if (!response.successful) {
-        if (isSubmitTransactionErrorResponse(response)) {
-          const resultCode =
-            response.extras?.result_codes?.operations?.[0] ||
-            response.extras?.result_codes?.transaction ||
-            "unknown_error";
-
-          throw new PiPaymentError(resultCode);
-        }
-      }
-
-      // @ts-expect-error StellarSdk.Horizon.HorizonApi.TransactionResponse.id is misstyped
-      const txid = response.id as string | undefined;
-      if (!txid) {
-        throw new PiPaymentError("unknown_error");
-      }
-
-      return txid;
+      const payment = await this.getPayment(paymentId);
+      this.refuseClosedPayment(payment, record);
+      const horizon = this.getHorizonClient(payment.network);
+      const transaction = await this.buildA2UTransaction(horizon, this.transactionData(payment), payment.network);
+      const signed = signedPayout(transaction);
+      // A completePayment can have finished while the transaction was prepared.
+      if (record.completed) throw alreadyCompleted(paymentId);
+      this.track(record, signed, false);
+      return await this.finishSend(paymentId, record, horizon, transaction, signed);
     } catch (err) {
-      if (err instanceof PiPaymentError) {
-        throw err;
-      }
-
-      throw new PiPaymentError("unknown_error");
+      throw err instanceof PiPaymentError ? err : new PiPaymentError("unknown_error");
     } finally {
-      this.currentPayment = null;
+      this.release(paymentId, record);
+    }
+  };
+
+  // Sends the transaction in envelopeXdr again (from an earlier unknown_error), after checking it on chain: a
+  // transaction can land only once, so this can't pay twice. Returns its txid once it landed.
+  public resubmitPayment = async (paymentId: string, envelopeXdr: string): Promise<string> => {
+    const record = this.record(paymentId);
+    if (record.busy) throw busyConflict(paymentId, record);
+    if (record.completed) throw alreadyCompleted(paymentId);
+    if (record.cancelUncertain) throw cancelUnsettled(paymentId);
+    record.busy = "resubmit";
+    try {
+      const payment = await this.getPayment(paymentId);
+      const { transaction, signed } = parseEnvelope(envelopeXdr, payment, this.myKeypair);
+      if (record.sent && record.sent.txid !== signed.txid) throw unresolvedSend(paymentId, record.sent);
+      this.track(record, signed, false);
+      if (payment.status.developer_completed) {
+        record.completed = true;
+        throw alreadyCompleted(paymentId);
+      }
+      if (payment.transaction?.txid === signed.txid) return this.landed(record, signed);
+      const horizon = this.getHorizonClient(payment.network);
+      const status = await this.checkOnChain(paymentId, horizon, signed);
+      if (status === "landed") return this.landedFor(payment, record, signed);
+      if (status !== "open") throw this.settledUnpaid(paymentId, record, signed, status);
+      if (payment.status.cancelled || payment.status.user_cancelled) {
+        throw new PiPaymentError("cancelled_payment", {
+          messageOverride:
+            "The payment is cancelled: the transaction wasn't sent again. It may still land until maxTime.",
+          data: { paymentId, ...recovery(signed) },
+        });
+      }
+      return await this.finishSend(paymentId, record, horizon, transaction, signed, payment);
+    } catch (err) {
+      throw err instanceof PiPaymentError ? err : new PiPaymentError("unknown_error", { data: { paymentId } });
+    } finally {
+      this.release(paymentId, record);
     }
   };
 
   public completePayment = async (paymentId: string, txid: string): Promise<PaymentDTO> => {
     try {
-      const response = await this.api.post<PaymentDTO>(`/payments/${paymentId}/complete`, { txid });
+      const response = await this.api.post<PaymentDTO>(`/payments/${encodeURIComponent(paymentId)}/complete`, { txid });
+      if (response.data?.status?.developer_completed === true) this.markCompleted(paymentId);
       return response.data;
     } catch (err) {
       if (isAxiosError<PiPaymentApiCompleteError>(err) && err.response?.data) {
+        if (err.response.data.error === "already_completed") this.markCompleted(paymentId);
         throw new PiPaymentError(err.response.data.error, {
           messageOverride: err.response.data.error_message,
           data:
@@ -119,14 +141,12 @@ export default class PiNetwork {
         });
       }
       throw new PiPaymentError("unknown_error");
-    } finally {
-      this.currentPayment = null;
     }
   };
 
   public getPayment = async (paymentId: string): Promise<PaymentDTO> => {
     try {
-      const response = await this.api.get<PaymentDTO>(`/payments/${paymentId}`);
+      const response = await this.api.get<PaymentDTO>(`/payments/${encodeURIComponent(paymentId)}`);
       return response.data;
     } catch (err) {
       if (isAxiosError<{ error: "payment_not_found"; error_message: string }>(err) && err.response?.data.error) {
@@ -138,25 +158,28 @@ export default class PiNetwork {
     }
   };
 
-  public cancelPayment = async (paymentId: string): Promise<PaymentDTO> => {
+  // Cancels the payment on the Pi Platform. When a transaction was sent for it (an earlier unknown_error), pass its
+  // envelopeXdr: the payment is cancelled only once that transaction can no longer pay it (failed, or not on chain
+  // after its maxTime).
+  public cancelPayment = async (paymentId: string, options?: CancelPaymentOptions): Promise<PaymentDTO> => {
+    const record = this.record(paymentId);
+    if (record.busy) throw busyConflict(paymentId, record);
+    if (record.completed) throw alreadyCompleted(paymentId);
+    const envelopeXdr = options?.envelopeXdr;
+    if (record.sent && envelopeXdr === undefined) {
+      throw new PiPaymentError("payment_tx_present", {
+        messageOverride: `Transaction ${record.sent.txid} was sent for this payment: pass its envelopeXdr to cancelPayment so it is checked on chain first.`,
+        data: { paymentId, ...recovery(record.sent) },
+      });
+    }
+    record.busy = "cancel";
     try {
-      const response = await this.api.post<PaymentDTO>(`/payments/${paymentId}/cancel`);
-      return response.data;
+      if (envelopeXdr !== undefined) await this.checkCancellable(paymentId, record, envelopeXdr);
+      return await this.requestCancel(paymentId, record);
     } catch (err) {
-      if (isAxiosError<PiPaymentApiCancelError>(err) && err.response?.data) {
-        throw new PiPaymentError(err.response.data.error, {
-          messageOverride: err.response.data.error_message,
-          data:
-            err.response.data.error === "forbidden" ||
-            err.response.data.error === "already_completed" ||
-            err.response.data.error === "cancelled_payment"
-              ? { payment: err.response.data.payment }
-              : undefined,
-        });
-      }
-      throw new PiPaymentError("unknown_error");
+      throw err instanceof PiPaymentError ? err : new PiPaymentError("unknown_error", { data: { paymentId } });
     } finally {
-      this.currentPayment = null;
+      this.release(paymentId, record);
     }
   };
 
@@ -169,6 +192,184 @@ export default class PiNetwork {
     } catch (err) {
       throw new PiPaymentError("unknown_error");
     }
+  };
+
+  private record = (paymentId: string): PayoutRecord => {
+    let record = this.payouts.get(paymentId);
+    if (!record) {
+      record = {};
+      this.payouts.set(paymentId, record);
+    }
+    return record;
+  };
+
+  // Ends an operation; forgets a record with nothing left in it.
+  private release = (paymentId: string, record: PayoutRecord) => {
+    record.busy = undefined;
+    if (!record.sent && !record.completed && !record.cancelUncertain) this.payouts.delete(paymentId);
+  };
+
+  private markCompleted = (paymentId: string) => {
+    const record = this.record(paymentId);
+    record.completed = true;
+    this.track(record, undefined, false);
+  };
+
+  private refuseClosedPayment = (payment: PaymentDTO, record: PayoutRecord) => {
+    const paymentId = payment.identifier;
+    if (payment.status.developer_completed) {
+      record.completed = true;
+      throw alreadyCompleted(paymentId);
+    }
+    const txid = payment.transaction?.txid;
+    if (txid) throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid } });
+    if (payment.status.cancelled || payment.status.user_cancelled) {
+      throw new PiPaymentError("cancelled_payment", {
+        messageOverride: "The payment is cancelled on the Pi Platform.",
+        data: { paymentId },
+      });
+    }
+  };
+
+  private transactionData = (payment: PaymentDTO): TransactionData => ({
+    amount: payment.amount,
+    paymentIdentifier: payment.identifier,
+    fromAddress: payment.from_address,
+    toAddress: payment.to_address,
+  });
+
+  // Sends a signed transaction and applies the outcome to the record.
+  private finishSend = async (
+    paymentId: string,
+    record: PayoutRecord,
+    horizon: StellarSdk.Horizon.Server,
+    transaction: StellarSdk.Transaction,
+    signed: SignedPayout,
+    payment?: PaymentDTO
+  ): Promise<string> => {
+    const result = await send(horizon, transaction, signed);
+    if (result.outcome === "landed")
+      return payment ? this.landedFor(payment, record, signed) : this.landed(record, signed);
+    if (result.outcome === "unknown") throw unknownOutcome(paymentId, signed);
+    // A resubmitted envelope can be refused because it already landed (on a replica this one hasn't caught up with).
+    if (payment) {
+      const status = await this.checkOnChain(paymentId, horizon, signed);
+      if (status === "landed") return this.landedFor(payment, record, signed);
+      if (status !== "open") throw this.settledUnpaid(paymentId, record, signed, status);
+      if (result.code === "tx_bad_seq") {
+        throw new PiPaymentError("tx_bad_seq", { data: { paymentId, ...recovery(signed) } });
+      }
+    }
+    this.track(record, undefined, false);
+    throw new PiPaymentError(result.code as PiPaymentErrorCode, { data: { paymentId, txid: signed.txid } });
+  };
+
+  private landed = (record: PayoutRecord, signed: SignedPayout): string => {
+    this.track(record, signed, true);
+    return signed.txid;
+  };
+
+  // The transaction this instance tracks for the payment, and whether it landed: always set together.
+  private track = (record: PayoutRecord, sent: SignedPayout | undefined, landed: boolean) => {
+    record.sent = sent;
+    record.landed = sent ? landed : false;
+  };
+
+  // A transaction that landed for a payment the platform no longer links to it paid outside the payment.
+  private landedFor = (payment: PaymentDTO, record: PayoutRecord, signed: SignedPayout): string => {
+    const linkedTxid = payment.transaction?.txid;
+    if ((linkedTxid && linkedTxid !== signed.txid) || payment.status.cancelled || payment.status.user_cancelled) {
+      this.track(record, undefined, false);
+      throw new PiPaymentError("landed_unlinked", {
+        data: { paymentId: payment.identifier, txid: signed.txid, ...(linkedTxid && { linkedTxid }) },
+      });
+    }
+    return this.landed(record, signed);
+  };
+
+  // failed or expired: the transaction can never pay the payment.
+  private settledUnpaid = (paymentId: string, record: PayoutRecord, signed: SignedPayout, status: ChainStatus) => {
+    this.track(record, undefined, false);
+    return status === "expired"
+      ? new PiPaymentError("envelope_expired", { data: { paymentId, txid: signed.txid, maxTime: signed.maxTime } })
+      : new PiPaymentError("tx_failed", {
+          messageOverride: "The transaction failed on chain: it paid nothing.",
+          data: { paymentId, txid: signed.txid },
+        });
+  };
+
+  private checkOnChain = async (paymentId: string, horizon: StellarSdk.Horizon.Server, signed: SignedPayout) => {
+    try {
+      return await chainStatus(horizon, signed);
+    } catch {
+      throw unknownOutcome(paymentId, signed);
+    }
+  };
+
+  // Before a cancel with an envelope: the envelope's transaction must not be able to pay the payment any more.
+  private checkCancellable = async (paymentId: string, record: PayoutRecord, envelopeXdr: unknown) => {
+    const payment = await this.getPayment(paymentId);
+    const { signed } = parseEnvelope(envelopeXdr, payment, this.myKeypair);
+    if (record.sent && record.sent.txid !== signed.txid) throw unresolvedSend(paymentId, record.sent);
+    const paid = (sent: SignedPayout) =>
+      new PiPaymentError("payment_tx_present", {
+        messageOverride: `Transaction ${sent.txid} paid this payment: complete it with completePayment instead of cancelling.`,
+        data: { paymentId, ...recovery(sent) },
+      });
+    if (payment.transaction?.txid === signed.txid) {
+      this.landed(record, signed);
+      throw paid(signed);
+    }
+    const status = await this.checkOnChain(paymentId, this.getHorizonClient(payment.network), signed);
+    if (status === "landed") {
+      this.landedFor(payment, record, signed); // landed_unlinked if the platform doesn't link it
+      throw paid(signed);
+    }
+    if (status === "open") {
+      this.track(record, signed, false);
+      throw new PiPaymentError("payment_tx_present", {
+        messageOverride: `Transaction ${signed.txid} may still land until its maxTime: cancel after maxTime has passed.`,
+        data: { paymentId, ...recovery(signed) },
+      });
+    }
+    this.track(record, undefined, false);
+  };
+
+  private requestCancel = async (paymentId: string, record: PayoutRecord): Promise<PaymentDTO> => {
+    let response;
+    try {
+      response = await this.api.post<PaymentDTO>(`/payments/${encodeURIComponent(paymentId)}/cancel`);
+    } catch (err) {
+      const answer = isAxiosError<PiPaymentApiCancelError>(err) ? err.response : undefined;
+      const status = answer?.status ?? 0;
+      if (status >= 400 && status < 500 && typeof answer?.data?.error === "string") {
+        const data = answer.data;
+        if (data.error === "already_completed") this.markCompleted(paymentId);
+        if (data.error === "cancelled_payment") record.cancelUncertain = false;
+        throw new PiPaymentError(data.error, {
+          messageOverride: data.error_message,
+          data:
+            data.error === "forbidden" || data.error === "already_completed" || data.error === "cancelled_payment"
+              ? { paymentId, payment: data.payment }
+              : { paymentId },
+        });
+      }
+      record.cancelUncertain = true;
+      throw new PiPaymentError("unknown_error", {
+        messageOverride:
+          "The cancel request may have been applied: call cancelPayment again (or getPayment) to settle it.",
+        data: { paymentId },
+      });
+    }
+    if (response.data?.status?.cancelled === true) {
+      record.cancelUncertain = false;
+      return response.data;
+    }
+    // Still open: this request didn't cancel it, and says nothing about an earlier cancel whose outcome is unknown.
+    throw new PiPaymentError("unknown_error", {
+      messageOverride: "The Pi Platform answered the cancel, but the payment is still open.",
+      data: { paymentId, payment: response.data },
+    });
   };
 
   private validateApiKey = (apiKey: unknown) => {
@@ -237,6 +438,7 @@ export default class PiNetwork {
 }
 
 export { PiPaymentError, SmartContract, PiSubscriptionError };
+export type { CancelPaymentOptions } from "./types/index.js";
 export type {
   IntegerInput,
   ProcessMode,

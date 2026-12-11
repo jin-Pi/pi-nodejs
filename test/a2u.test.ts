@@ -18,7 +18,6 @@ const PAYMENT_ID = "payment-123";
 const SEQUENCE = "41";
 const BASE_FEE = "100000";
 const SERVER_DATE = Date.UTC(2030, 0, 1); // far from now, so the timebounds can only come from the Date header
-const TX_HASH = "ab".repeat(32);
 
 const { xdr } = StellarSdk;
 
@@ -139,10 +138,14 @@ after(async () => {
 beforeEach(() => {
   requests = [];
   dropSubmission = false;
-  submitReply = () => ({
-    status: 200,
-    body: { id: TX_HASH, hash: TX_HASH, successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() },
-  });
+  // Horizon answers with the hash of the transaction it was given.
+  submitReply = () => {
+    const hash = postedTransaction().hash().toString("hex");
+    return {
+      status: 200,
+      body: { id: hash, hash, successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() },
+    };
+  };
 });
 
 describe("A2U submitPayment against a Horizon stub", () => {
@@ -150,7 +153,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
 
     const txid = await pi.submitPayment(PAYMENT_ID);
-    assert.equal(txid, TX_HASH);
+    assert.equal(txid, postedTransaction().hash().toString("hex"));
 
     const platform = requests.find((r) => r.path === `/v2/payments/${PAYMENT_ID}`);
     assert.equal(platform?.headers.authorization, `Key ${API_KEY}`);

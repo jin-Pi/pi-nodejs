@@ -104,6 +104,12 @@ async function checkPayments() {
   const amount: number = payment.amount;
   // @ts-expect-error the payment's amount is a number
   const invalidAmount: string = payment.amount;
+  const resubmitted: string = await pi.resubmitPayment("payment-id", "envelope-xdr");
+  await pi.cancelPayment("payment-id", { envelopeXdr: "envelope-xdr" });
+  // @ts-expect-error the cancel options only take an envelope
+  await pi.cancelPayment("payment-id", { txid: "txid" });
+  const error = new PiPaymentError("envelope_expired");
+  const recovery: [string | undefined, number | undefined, string | undefined] = [error.txid, error.maxTime, error.envelopeXdr];
   await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { mode: "simulate" });
   // @ts-expect-error the mode is restricted by the subscription declarations
   await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { mode: "invalid" });
@@ -130,6 +136,9 @@ if (actual !== expected) throw new Error("Expected ${bundle} as the entry point"
 for (const exported of [PiNetwork, PiPaymentError, PiSubscriptionError, SmartContract.Subscription.process]) {
   if (typeof exported !== "function") throw new Error("Expected a function export");
 }
+const stellar = ${load}("@stellar/stellar-sdk");
+const sdk = new PiNetwork("api-key", (stellar.Keypair ?? stellar.default.Keypair).random().secret());
+if (typeof sdk.resubmitPayment !== "function") throw new Error("Expected resubmitPayment");
 `;
   try {
     run(process.execPath, [`--input-type=${type}`, "-e", source], tmp);

@@ -65,7 +65,7 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
      setGlobalDispatcher(new EnvHttpProxyAgent());
      ```
 
-The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
+7. **Payouts fail closed:** `submitPayment` refuses to send a second transaction for a payment while this instance knows of one that may still land, and an unknown outcome now throws `unknown_error` with `txid`, `maxTime` and `envelopeXdr` to recover it (see [Recovering a payout](#recovering-a-payout)). `cancelPayment` takes an optional second argument for that recovery, and there is a new `resubmitPayment`. The other payment methods, their arguments and their return values are unchanged.
 
 ## SDK structure
 
@@ -75,9 +75,10 @@ pi-backend
 │     new PiNetwork(apiKey, walletPrivateSeed)
 │     .createPayment(paymentArgs)
 │     .submitPayment(paymentId)
+│     .resubmitPayment(paymentId, envelopeXdr)
 │     .completePayment(paymentId, txid)
 │     .getPayment(paymentId)
-│     .cancelPayment(paymentId)
+│     .cancelPayment(paymentId, options?)
 │     .getIncompleteServerPayments()
 ├── SmartContract                               same path as the client SDK's Pi.SmartContract
 │     └── Subscription
@@ -199,6 +200,17 @@ This method creates a payment transaction and submits it to the Pi Blockchain.
 - Required parameter: `paymentId`
 - Return value: `a transaction identifier (txid: string)`
 
+It reads the payment from the Pi Platform first and refuses (sending nothing) when the payment is completed (`already_completed`), cancelled (`cancelled_payment`) or already linked to a transaction (`payment_already_has_linked_txid`). Within one `PiNetwork` instance it also refuses with `payment_tx_present` while another operation on the same payment runs, or while a transaction it sent for the payment may still land or has landed and isn't completed. When Horizon's answer is lost, it throws `unknown_error` with `txid`, `maxTime` and `envelopeXdr`: see [Recovering a payout](#recovering-a-payout).
+
+### `resubmitPayment`
+
+Finishes a payout whose outcome was unknown, from the envelope of the earlier `unknown_error`.
+
+- Required parameters: `paymentId, envelopeXdr`
+- Return value: `a transaction identifier (txid: string)`
+
+It checks that the envelope is a transaction this app wallet signed for this payment (otherwise `envelope_mismatch`), then looks it up on Horizon. If it landed, it returns its txid without sending anything. If it is not on chain and still valid, it sends the same envelope again: a transaction can land only once, so this can't pay twice. If it can no longer land (its `maxTime` has passed), it throws `envelope_expired`. If it landed but the Pi Platform doesn't link it to the payment (the payment was cancelled, or is linked to another transaction, in `linkedTxid`), it throws `landed_unlinked`: the transaction paid outside the payment, so don't pay again.
+
 ### `completePayment`
 
 This method completes the payment in the Pi server.
@@ -250,7 +262,27 @@ This method returns a payment object if it exists.
 This method cancels the payment in the Pi server.
 
 - Required parameter: `paymentId`
+- Optional parameter: `options: { envelopeXdr?: string }`
 - Return value: `a payment object (payment: PaymentDTO)`
+
+If a transaction was sent for the payment (an earlier `unknown_error`), pass its `envelopeXdr`. The payment is cancelled only once that transaction can't pay it any more: it failed, or it is not on chain after its `maxTime`. While it may still land, or if it landed, the cancel is refused with `payment_tx_present` (complete a paid payment with `completePayment` instead). Without the envelope, an instance that sent a transaction for the payment refuses the cancel the same way. When the cancel request's own answer is lost, it throws `unknown_error`, and the instance refuses new transactions for the payment until a later `cancelPayment` gets an answer that shows the payment cancelled.
+
+### Recovering a payout
+
+A payout's outcome is unknown when Horizon's answer is lost: the transaction may or may not have landed, and it can still land until its `maxTime`. `submitPayment` then throws `unknown_error` with:
+
+- `txid`: the transaction's hash, to look it up;
+- `maxTime`: Unix seconds on the network's clock, after which it can no longer be included;
+- `envelopeXdr`: the signed transaction (no secret in it), to finish or settle it.
+
+Recover with `resubmitPayment(paymentId, envelopeXdr)` (sends it again if needed and returns the txid once it landed), or after `maxTime` with `cancelPayment(paymentId, { envelopeXdr })` (cancels only if it didn't pay).
+
+The SDK keeps what it knows about a payment in memory, per `PiNetwork` instance. Your app must:
+
+- run one payout operation per payment at a time across all workers and processes (for example, a lock or a queue keyed by payment ID); two instances can each send a fresh transaction for the same payment;
+- store the payment ID before `submitPayment`, and `txid`, `maxTime` and `envelopeXdr` durably as soon as an error carries them;
+- after a crash, a restart or a missing reply, reconcile before sending again: call `resubmitPayment` or `cancelPayment` with the stored envelope instead of `submitPayment`;
+- if the recovery data was lost, check the payment on the Pi Platform (`getPayment`) and the app wallet's transactions on Horizon (the payment ID is the transaction memo) before paying again.
 
 ### `getIncompleteServerPayments`
 
